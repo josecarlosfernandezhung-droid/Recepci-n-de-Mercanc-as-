@@ -1,1 +1,246 @@
+name: Compilar APK
 
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Instalar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Crear proyecto Capacitor a partir de index.html
+        run: |
+          test -f index.html || { echo "Falta index.html en la raiz del repositorio"; exit 1; }
+          mkdir -p www
+          cp index.html www/index.html
+          cat > package.json <<'JSON'
+          {
+            "name": "recepcion-mercancia",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^6.2.0",
+              "@capacitor/cli": "^6.2.0",
+              "@capacitor/core": "^6.2.0",
+              "@capacitor/filesystem": "^6.0.0",
+              "@capacitor/share": "^6.0.0"
+            }
+          }
+          JSON
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.tototools.recepcion",
+            "appName": "Recepción de Mercancía",
+            "webDir": "www",
+            "server": {
+              "androidScheme": "http",
+              "cleartext": true
+            },
+            "plugins": {
+              "CapacitorHttp": { "enabled": true }
+            }
+          }
+          JSON
+
+      - name: Instalar dependencias
+        run: npm install
+
+      - name: Añadir plataforma Android
+        run: npx cap add android
+
+      - name: Poner el icono de la app (a partir de icon.jpg)
+        run: |
+          test -f icon.jpg || { echo "Falta icon.jpg en la raiz del repositorio"; exit 1; }
+          RES=android/app/src/main/res
+          # quitar los iconos por defecto de Capacitor
+          rm -f $RES/drawable/ic_launcher_background.xml $RES/drawable-v24/ic_launcher_foreground.xml
+          rm -f $RES/mipmap-*/ic_launcher*.png $RES/mipmap-anydpi-v26/ic_launcher*.xml
+          cat > make_icons.py <<'PY'
+          import os, sys
+          import numpy as np
+          from PIL import Image, ImageDraw
+
+          src_path, res = sys.argv[1], sys.argv[2]
+          src = Image.open(src_path).convert('RGB')
+          W = 1024
+          src = src.resize((W, W), Image.LANCZOS)
+
+          # color de fondo = promedio de puntos del borde (lejos de las esquinas blancas)
+          pts = [(512, 6), (6, 512), (512, 1017), (1017, 512), (300, 60), (100, 900), (900, 100), (700, 970)]
+          bg = tuple(int(round(sum(src.getpixel(p)[i] for p in pts) / len(pts))) for i in range(3))
+          hexbg = '#%02X%02X%02X' % bg
+
+          def rounded_mask(size, radius, inset=0, ss=4):
+              m = Image.new('L', (size * ss, size * ss), 0)
+              ImageDraw.Draw(m).rounded_rectangle([inset * ss, inset * ss, (size - inset) * ss - 1, (size - inset) * ss - 1], radius=radius * ss, fill=255)
+              return m.resize((size, size), Image.LANCZOS)
+
+          legacy = src.convert('RGBA'); legacy.putalpha(rounded_mask(W, 196, 2))
+          cm = Image.new('L', (W * 4, W * 4), 0); ImageDraw.Draw(cm).ellipse([0, 0, W * 4 - 1, W * 4 - 1], fill=255)
+          rnd = src.convert('RGBA'); rnd.putalpha(cm.resize((W, W), Image.LANCZOS))
+
+          a = np.asarray(src).astype('float32')
+          d = np.sqrt(((a - np.array(bg, dtype='float32')) ** 2).sum(axis=2))
+          alpha = np.clip((d - 14) / 22, 0, 1)
+          corner = np.asarray(rounded_mask(W, 196, 12)).astype('float32') / 255
+          fg = Image.fromarray(np.dstack([a, alpha * corner * 255]).astype('uint8'), 'RGBA')
+
+          # centro del dibujo dentro de la imagen
+          ys, xs = np.where((alpha * corner) > 0.5)
+          cx, cy = (xs.min() + xs.max()) / 2.0, (ys.min() + ys.max()) / 2.0
+          size_dp = max(xs.max() - xs.min(), ys.max() - ys.min())
+          K = min(0.085, 56.0 / size_dp)     # dp por pixel: el dibujo cabe en la zona segura (72 dp)
+
+          def foreground(px):
+              k = K * px / 108.0
+              side = int(round(W * k))
+              scaled = fg.resize((side, side), Image.LANCZOS)
+              canvas = Image.new('RGBA', (px, px), (0, 0, 0, 0))
+              canvas.paste(scaled, (int(round(px / 2 - cx * k)), int(round(px / 2 - cy * k))), scaled)
+              return canvas
+
+          dens = {'mdpi': (48, 108), 'hdpi': (72, 162), 'xhdpi': (96, 216), 'xxhdpi': (144, 324), 'xxxhdpi': (192, 432)}
+          for n, (l, f) in dens.items():
+              dd = os.path.join(res, 'mipmap-' + n)
+              os.makedirs(dd, exist_ok=True)
+              legacy.resize((l, l), Image.LANCZOS).save(os.path.join(dd, 'ic_launcher.png'))
+              rnd.resize((l, l), Image.LANCZOS).save(os.path.join(dd, 'ic_launcher_round.png'))
+              foreground(f).save(os.path.join(dd, 'ic_launcher_foreground.png'))
+
+          xml = '''<?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          '''
+          os.makedirs(os.path.join(res, 'mipmap-anydpi-v26'), exist_ok=True)
+          for nm in ('ic_launcher.xml', 'ic_launcher_round.xml'):
+              open(os.path.join(res, 'mipmap-anydpi-v26', nm), 'w').write(xml)
+          os.makedirs(os.path.join(res, 'values'), exist_ok=True)
+          open(os.path.join(res, 'values', 'ic_launcher_background.xml'), 'w').write(
+              '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">' + hexbg + '</color>\n</resources>\n')
+          print('Iconos generados. Fondo', hexbg)
+          PY
+          python3 -m venv /tmp/iconenv
+          /tmp/iconenv/bin/pip install --quiet pillow numpy
+          /tmp/iconenv/bin/python make_icons.py icon.jpg "$RES"
+
+      - name: Permitir conexión HTTP al servidor local (WiFi)
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          grep -q 'usesCleartextTraffic' "$MANIFEST" || sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          grep -n 'usesCleartextTraffic' "$MANIFEST"
+
+      - name: Añadir guardado en la carpeta Descargas (plugin nativo)
+        run: |
+          JAVA_DIR=android/app/src/main/java/com/tototools/recepcion
+          ls "$JAVA_DIR"
+          cat > "$JAVA_DIR/DownloaderPlugin.java" <<'JAVA'
+          package com.tototools.recepcion;
+
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          import java.io.OutputStream;
+
+          @CapacitorPlugin(name = "Downloader")
+          public class DownloaderPlugin extends Plugin {
+
+              @PluginMethod
+              public void save(PluginCall call) {
+                  String name = call.getString("name");
+                  String mime = call.getString("mime", "application/octet-stream");
+                  String b64 = call.getString("base64");
+                  if (name == null || b64 == null) {
+                      call.reject("Faltan datos del archivo");
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                      call.reject("Android antiguo: se usara compartir");
+                      return;
+                  }
+                  try {
+                      byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                      ContentResolver resolver = getContext().getContentResolver();
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                      values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                      values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                      Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                      if (uri == null) {
+                          call.reject("No se pudo crear el archivo");
+                          return;
+                      }
+                      OutputStream os = resolver.openOutputStream(uri);
+                      if (os == null) {
+                          call.reject("No se pudo abrir el archivo");
+                          return;
+                      }
+                      os.write(bytes);
+                      os.close();
+                      JSObject ret = new JSObject();
+                      ret.put("where", "Descargas");
+                      call.resolve(ret);
+                  } catch (Exception e) {
+                      call.reject("Error al guardar: " + e.getMessage());
+                  }
+              }
+          }
+          JAVA
+          cat > "$JAVA_DIR/MainActivity.java" <<'JAVA'
+          package com.tototools.recepcion;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(DownloaderPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          JAVA
+
+      - name: Sincronizar web con Android
+        run: npx cap sync android
+
+      - name: Compilar APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Subir APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Recepcion-Mercancia-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
